@@ -1,0 +1,5 @@
+customer_id,customer_name,order_count,total_amount
+1,Ada,2,55.50
+2,Grace,2,57.75
+3,Linus,3,115.85
+5,Alan,1,70.00

@@ -1,0 +1,12 @@
+models:
+  - name: customer_totals
+    description: One row per customer who has at least one completed order.
+    columns:
+      - name: customer_id
+        description: The customer's id.
+      - name: customer_name
+        description: The customer's name.
+      - name: order_count
+        description: Number of the customer's orders whose status is 'completed'.
+      - name: total_amount
+        description: Sum of amount over the customer's completed orders, rounded to 2 decimals.

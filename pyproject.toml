@@ -1,0 +1,19 @@
+[project]
+name = "elt-rl-env"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "EricW358", email = "eric.yq.wang06@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "tinker-cookbook>=0.7.1",
+]
+
+[project.scripts]
+elt-rl-env = "elt_rl_env:main"
+
+[build-system]
+requires = ["uv_build>=0.13.12,<0.14.0"]
+build-backend = "uv_build"

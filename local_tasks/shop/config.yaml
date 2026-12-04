@@ -1,0 +1,13 @@
+# A tiny ELT task that needs no accounts: CSV files are the sources and a
+# SQLite file is the warehouse. It has the same shape as an ELT-Bench task.
+sources:
+  - table: customers
+    path: sources/customers.csv
+    sync_mode: full_refresh_append
+  - table: orders
+    path: sources/orders.csv
+    sync_mode: full_refresh_append
+local:
+  config:
+    database: FILLED_IN_PER_ATTEMPT  # the path of this attempt's SQLite file
+    schema: shop
