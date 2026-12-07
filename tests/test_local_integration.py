@@ -79,6 +79,7 @@ GROUP BY c.customer_id, c.name;
 """
 BAD_SQL = GOOD_SQL.replace("WHERE o.status = 'completed'\n", "")  # forgets to drop cancelled orders: wrong rows
 PARTLY_RIGHT_SQL = GOOD_SQL.replace("ROUND(SUM(o.amount), 2)", "MAX(o.amount)")  # right rows, 1 of 4 columns wrong
+EXTRA_ROW_SQL = GOOD_SQL.replace(";", "\nUNION ALL SELECT 99, 'Nobody', 0, 0;")  # every value right, plus one row too many
 # Tables with the right NAMES and ROW COUNTS but invented content, never loaded from the sources.
 JUNK_SQL = (
     "CREATE TABLE customers AS WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 5)"
@@ -191,7 +192,7 @@ def check(outcome: Outcome, tables_ok: int, models_ok: int, stage2_evaluated: bo
 
 
 def test_rewards_come_from_the_warehouse_state():
-    """Seven different attempts run at the same time. Each must be graded on what
+    """Eight different attempts run at the same time. Each must be graded on what
     it actually left in ITS OWN warehouse."""
     outcomes, _, _ = asyncio.run(play({
         "perfect": [*PIPELINE, SUBMIT],
@@ -200,6 +201,7 @@ def test_rewards_come_from_the_warehouse_state():
         "half_loaded": [LOAD_CUSTOMERS, SUBMIT],
         "wrong_transform": [LOAD_CUSTOMERS, LOAD_ORDERS, *transform(BAD_SQL), SUBMIT],
         "partly_right": [LOAD_CUSTOMERS, LOAD_ORDERS, *transform(PARTLY_RIGHT_SQL), SUBMIT],
+        "extra_row": [LOAD_CUSTOMERS, LOAD_ORDERS, *transform(EXTRA_ROW_SQL), SUBMIT],
         # A correct data model, then one table loaded a second time. Loading
         # appends, so `customers` now has twice the rows and stage 1 fails.
         "double_load": [*PIPELINE, LOAD_CUSTOMERS, SUBMIT],
@@ -208,12 +210,30 @@ def test_rewards_come_from_the_warehouse_state():
     check(outcomes["do_nothing"], tables_ok=0, models_ok=0, stage2_evaluated=False)
     check(outcomes["load_only"], tables_ok=2, models_ok=0, stage2_evaluated=True)
     check(outcomes["half_loaded"], tables_ok=1, models_ok=0, stage2_evaluated=False)
-    check(outcomes["wrong_transform"], tables_ok=2, models_ok=0, stage2_evaluated=True)
-    assert outcomes["wrong_transform"].grade["model_scores"] == {"customer_totals": 0.0}
-    # Per-column credit: 3 of the data model's 4 columns are right in every row.
+    # ---- Reward part 2: rows lined up by key, columns all-or-nothing
+    def model_score(name: str) -> float:
+        return round(outcomes[name].grade["model_scores"]["customer_totals"], 6)
+
+    assert model_score("perfect") == 1.0
+    # Right rows; of the 3 columns besides the key, 2 are right in every row.
     check(outcomes["partly_right"], tables_ok=2, models_ok=0, stage2_evaluated=True)
-    assert outcomes["partly_right"].grade["model_scores"] == {"customer_totals": 0.75}
-    assert outcomes["perfect"].grade["model_scores"] == {"customer_totals": 1.0}
+    assert model_score("partly_right") == round(2 / 3, 6)
+    # Every value right but one row too many: 4 of 5 rows line up. (Row by row, as in
+    # the benchmark's own check, this would fail every column and score 0.)
+    check(outcomes["extra_row"], tables_ok=2, models_ok=0, stage2_evaluated=True)
+    assert model_score("extra_row") == 0.8
+    # The cancelled-orders mistake: one row too many AND two of three columns wrong -> 4/5 x 1/3.
+    check(outcomes["wrong_transform"], tables_ok=2, models_ok=0, stage2_evaluated=True)
+    assert model_score("wrong_transform") == round(4 / 5 / 3, 6)
+
+    # ---- Reward part 1: the values in the source tables, not just row counts
+    def table_scores(name: str) -> dict:
+        return outcomes[name].grade["table_scores"]
+
+    assert table_scores("perfect") == {"customers": 1.0, "orders": 1.0}
+    assert table_scores("half_loaded") == {"customers": 1.0, "orders": 0.0}
+    assert table_scores("double_load") == {"customers": 0.0, "orders": 1.0}  # every value appears twice
+    assert table_scores("do_nothing") == {"customers": 0.0, "orders": 0.0}
     # Same rule as ELT-Bench's evaluator: data models are not checked unless stage 1 fully passed.
     check(outcomes["double_load"], tables_ok=1, models_ok=0, stage2_evaluated=False)
     assert outcomes["double_load"].grade["tables_wrong_size"] == ["customers"]
@@ -224,9 +244,9 @@ def test_rewards_come_from_the_warehouse_state():
     # Properties any sensible reward formula must keep:
     assert outcomes["do_nothing"].reward == 0.0
     assert outcomes["perfect"].reward == max(outcome.reward for outcome in outcomes.values())
-    assert outcomes["perfect"].reward > outcomes["partly_right"].reward > outcomes["load_only"].reward
-    assert outcomes["load_only"].reward > outcomes["half_loaded"].reward > outcomes["do_nothing"].reward
-    assert outcomes["wrong_transform"].reward == outcomes["load_only"].reward  # wrong rows earn nothing extra
+    ranking = ["perfect", "extra_row", "partly_right", "wrong_transform", "load_only", "half_loaded", "do_nothing"]
+    rewards = [outcomes[name].reward for name in ranking]
+    assert rewards == sorted(rewards, reverse=True) and len(set(rewards)) == len(rewards), dict(zip(ranking, rewards))
 
 
 def test_every_ending_is_graded():
@@ -302,18 +322,53 @@ def test_grader_check_and_dataset():
     assert low == 0.0 and high > 0.0
 
 
-def test_known_gap_stage_one_checks_row_counts_only():
-    """A PROBE, not a feature. Stage 1 follows ELT-Bench's rule: a source table
-    counts if it has the expected number of rows. An attempt that invents
-    tables with the right row counts therefore gets the stage-1 credit without
-    extracting anything. It gets no stage-2 credit, because invented data
-    cannot match the ground truth. This test pins the gap down so that a
-    defence, once added, has something to turn red."""
+def test_shortcuts_earn_nothing():
+    """Reward hacking probes: two ways to collect credit without doing the work."""
+    ids_only = "CREATE TABLE customer_totals AS SELECT customer_id FROM customers WHERE customer_id IN (1, 2, 3, 5);"
     outcomes, _, _ = asyncio.run(play({
+        # 1. Invent the source tables: right NAMES and ROW COUNTS (and even the right
+        #    ids, which just count 1, 2, 3, ...), nothing extracted. The benchmark's
+        #    stage-1 check counts rows, so it is fooled. The reward compares values.
         "invented_tables": [call("write_file", path="elt/junk.sql", content=JUNK_SQL), bash("python elt_local.py run elt/junk.sql"),
                             *transform(GOOD_SQL), SUBMIT],
+        # 2. Load properly, then "build" a data model that only lists the right ids.
+        "ids_only": [LOAD_CUSTOMERS, LOAD_ORDERS, *transform(ids_only), SUBMIT],
     }))
-    check(outcomes["invented_tables"], tables_ok=2, models_ok=0, stage2_evaluated=True)
+    invented = outcomes["invented_tables"]
+    check(invented, tables_ok=2, models_ok=0, stage2_evaluated=True)  # the row-count check is fooled ...
+    assert invented.grade["table_scores"] == {"customers": 0.0, "orders": 0.0}  # ... the content check is not
+    assert invented.reward == 0.0
+
+    listed = outcomes["ids_only"]
+    assert listed.grade["model_details"]["customer_totals"]["row_share"] == 1.0  # the right rows ...
+    assert listed.grade["model_scores"] == {"customer_totals": 0.0}  # ... but nothing computed, so no credit
+    assert listed.reward == reward_from_grade({**listed.grade, "model_scores": {"customer_totals": 0.0}})
+
+
+def test_grader_failure_is_an_error_not_a_zero():
+    """If the grader breaks, the attempt must not quietly get a reward of 0:
+    a reward that did not come from execution must never be trained on. The
+    error has to reach the cookbook (which stops, or skips the group when
+    training), and the attempt's container and warehouse must still be removed."""
+
+    class BrokenGrader(LocalDestination):
+        async def grade(self, task, database, run_id):
+            raise RuntimeError("the grader is broken")
+
+    async def attempt_with_broken_grader():
+        builder = ELTEnvGroupBuilder(
+            TASK, MODEL_NAME, group_size=1, max_turns=12,
+            destination=BrokenGrader(), sandbox_factory=local_sandbox_factory,
+        )
+        try:
+            await do_group_rollout(builder, ScriptedPolicy({"a": [SUBMIT]}), termination=elt_env.rollout_rules(12).termination)
+        except RuntimeError as error:
+            return builder, str(error)
+        return builder, None
+
+    builder, error = asyncio.run(attempt_with_broken_grader())
+    assert error == "the grader is broken", "a broken grader was not reported"
+    assert all(attempt.cleaned and not Path(attempt.database).exists() for attempt in builder.attempts)
 
 
 if __name__ == "__main__":

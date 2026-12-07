@@ -4,8 +4,7 @@ Run from the elt-rl-env folder:
     uv run test_docker_sandbox.py
 
 It starts one sandbox container with the `books` task files in /workspace,
-runs a few scripted commands in it (the same idea as the scripted agents in
-the toy), and deletes the container.
+runs a few scripted commands in it, and deletes the container.
 
 Needs Docker Desktop running, with Airbyte and the source containers up.
 """
@@ -21,8 +20,8 @@ from docker_sandbox import DockerSandbox, _docker
 ELT_BENCH = Path(os.environ.get("ELT_BENCH_DIR", Path(__file__).resolve().parent.parent / "ELT-Bench"))
 TASK = "books"
 
-# Files in the task's input folder that the model must NOT be given.
-# snowflake_credential.json is the ADMIN login used for reset and grading.
+# Files in the task's input folder that the model must not be given.
+# snowflake_credential.json is the admin login used for reset and grading.
 HOST_ONLY_FILES = ("snowflake_credential.json",)
 
 results: list[tuple[str, bool, str]] = []
@@ -36,7 +35,7 @@ def check(name: str, passed: bool, detail: str = "") -> None:
 async def main() -> None:
     task_inputs = ELT_BENCH / "inputs" / TASK
     if not task_inputs.is_dir():
-        raise SystemExit(f"Task inputs not found at {task_inputs}. Set ELT_BENCH_DIR or run setup_one_task.sh.")
+        raise SystemExit(f"Task inputs not found at {task_inputs}. Set ELT_BENCH_DIR, and make sure the task has been set up in ELT-Bench.")
 
     # Copy the task files to a temporary folder, leaving the host-only files out.
     staging = Path(tempfile.mkdtemp(prefix="elt_workspace_"))

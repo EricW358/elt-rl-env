@@ -1,23 +1,20 @@
 """Destinations: everything that differs from one data warehouse to another.
 
-The environment (elt_env.py) never names a warehouse. It only talks to a
-`Destination`, which answers six questions:
+The environment (elt_env.py) only talks to a `Destination`:
 
     task_dir         where are the task's input files?
     namespace_for    where does one attempt keep its data?
-    write_namespace  how is the attempt's config pointed at that place?
+    write_namespace  point the attempt's config at that place
     reset            make that place empty
     grade            execute checks against it and report what is correct
     drop             delete it
 
-Two destinations are implemented:
+Two are implemented:
 
-    EltBenchDestination   a real warehouse (Snowflake), reset and graded by
-                          ELT-Bench's own code. Needs credentials.
-    LocalDestination      a SQLite file, graded by the same two rules.
-                          Needs nothing, so tests can run anywhere.
+    EltBenchDestination   a real warehouse (Snowflake), reset and graded by ELT-Bench's own code
+    LocalDestination      a SQLite file with the same grading rules, for the credential-free test
 
-To add a warehouse, write one more subclass. Nothing in elt_env.py changes.
+To add a warehouse, write one more subclass and register it in make_destination.
 """
 
 from __future__ import annotations
@@ -78,10 +75,13 @@ class Destination:
         (elt_env.reward_from_grade) works for all of them:
 
             ok, evaluator_error, task_graded        did the grader itself work?
-            tables_total, tables_ok, stage1_ok      source tables with the right row count
-            tables_missing, tables_wrong_size
-            models_total, models_ok, models         data models equal to the ground truth
-            model_scores                            per model, the fraction of columns that match
+            tables_total, tables_ok, stage1_ok      source tables with the right ROW COUNT
+            tables_missing, tables_wrong_size       (the benchmark's own stage-1 verdict)
+            table_scores, content_checked           per source table, 1 if every VALUE is right,
+                                                    else 0 (what the reward uses)
+            models_total, models_ok, models         data models fully equal to the ground truth
+            model_scores, model_details             per data model: row share x column share,
+                                                    rows lined up by the model's key
             stage2_evaluated                        models are only checked if stage 1 passed
         """
         raise NotImplementedError
@@ -137,14 +137,9 @@ INSTRUCTIONS:
 
 
 class EltBenchDestination(Destination):
-    """A real warehouse, seen from this (trusted) machine.
-
-    Reset and grading are done by ELT-Bench's own code (through
-    elt_host_ops.py), which already supports snowflake, databricks and
-    redshift behind one interface. Only Snowflake has been set up and tested
-    here; for the other two, `namespace_for` and the `drop` command in
-    elt_host_ops.py are the parts to check first.
-    """
+    """A real warehouse, reset and graded by ELT-Bench's own code through
+    elt_host_ops.py. Only Snowflake has been run. For databricks and redshift,
+    check `namespace_for` and the `drop` command in elt_host_ops.py first."""
 
     display_names = {"snowflake": "Snowflake", "databricks": "Databricks", "redshift": "Redshift"}
     # ELT-Bench keeps one inputs folder per warehouse (see its setup/write_config.py).
@@ -152,27 +147,29 @@ class EltBenchDestination(Destination):
 
     system_intro = ELT_BENCH_SYSTEM_INTRO
     task_instruction = ELT_BENCH_TASK_INSTRUCTION
-    # Removes the sources, destination and connections the model created in Airbyte.
+    # Run in /workspace before the container is deleted: removes what the model
+    # created in Airbyte. Exits with Terraform's exit code, so a failure is reported.
     sandbox_cleanup_command = (
-        "cd /workspace/elt && test -f terraform.tfstate && terraform destroy -auto-approve -input=false || true"
+        "cd elt 2>/dev/null && [ -f terraform.tfstate ]"
+        " || { echo 'no Terraform state in elt/: nothing to remove from Airbyte'; exit 0; }; "
+        "terraform destroy -auto-approve -input=false -no-color 2>&1 | tail -n 5; exit ${PIPESTATUS[0]}"
     )
 
     def __init__(self, name: str = "snowflake", elt_bench: Path = ELT_BENCH_DIR, credential: Path | None = None):
         self.name = name
         self.display_name = self.display_names.get(name, name)
         self.elt_bench = Path(elt_bench)
-        # The ADMIN login. Used only by host-side reset, grading and cleanup.
+        # The admin login, used only on the host for reset, grading and cleanup.
         self.credential = credential or self.elt_bench / "setup" / "destination" / f"{name}_credential.json"
-        self.python = self.elt_bench / "setup" / ".venv" / "bin" / "python"
+        # A Python that has ELT-Bench's setup requirements installed (it runs elt_host_ops.py).
+        self.python = Path(os.environ.get("ELT_BENCH_PYTHON", self.elt_bench / "setup" / ".venv" / "bin" / "python"))
 
     def task_dir(self, task: str) -> Path:
         return self.elt_bench / self.input_folders.get(self.name, "inputs") / task
 
     def namespace_for(self, task: str, run_id: str) -> tuple[str, str]:
-        """Every attempt gets its OWN database, so attempts running at the same
-        time, even on the same task, cannot see or disturb each other. The
-        schema is named after the task, which is the layout ELT-Bench's
-        evaluator expects."""
+        """One database per attempt, so attempts that run at the same time do not
+        share tables. The schema is the task name, as ELT-Bench's evaluator expects."""
         return f"ELT_RL_{run_id.upper()}", task
 
     async def reset(self, workspace: Path, database: str, schema: str) -> dict:
@@ -180,7 +177,7 @@ class EltBenchDestination(Destination):
         return await self._host_op("reset", "--task-dir", str(workspace), timeout=300)
 
     async def grade(self, task: str, database: str, run_id: str) -> dict:
-        """Run ELT-Bench's official evaluator on one attempt's database."""
+        """Run ELT-Bench's evaluator on one attempt's database."""
         return await self._host_op(
             "grade", "--task", task, "--database", database, "--run-id", f"elt_rl_{run_id}", timeout=900
         )
@@ -241,13 +238,12 @@ LOCAL_TASK_INSTRUCTION = """Build the ELT pipeline for the `{task}` task now.
 
 
 class LocalDestination(Destination):
-    """A SQLite file per attempt, graded by the same two rules ELT-Bench uses:
+    """A SQLite file per attempt, graded by the same rules as the real warehouse.
 
-    stage 1: every source table exists with the expected number of rows;
-    stage 2: every data model equals the ground-truth CSV (rows sorted by the
-             model's key), checked only if stage 1 fully passed.
-
-    The answers live in local_answers/, outside the task folder, so they are
+    Stage 1 checks that every source table has the expected row count. The
+    reward's loading part compares each table's values with its source file.
+    Data models are compared with the answer CSVs only if stage 1 passed.
+    The answers are in local_answers/, outside the task folder, so they are
     never copied into an attempt's workspace.
     """
 
@@ -282,6 +278,8 @@ class LocalDestination(Destination):
         expected_counts: dict[str, int] = json.loads((answers / "table_counts.json").read_text())
         sort_keys: dict[str, list[str]] = json.loads((answers / "sort_key.json").read_text())
         truth_files = sorted((answers / "ground_truth").glob("*.csv"))
+        task_config = yaml.safe_load((self.task_dir(task) / "config.yaml").read_text())
+        source_files = {source["table"]: self.task_dir(task) / source["path"] for source in task_config["sources"]}
 
         connection = sqlite3.connect(f"file:{database}?mode=ro", uri=True)  # the grader only reads
         try:
@@ -298,13 +296,19 @@ class LocalDestination(Destination):
                     tables_ok.append(table)
             stage1_ok = len(tables_ok) == len(expected_counts)
 
-            # ---- Stage 2: data models equal the ground truth (only if stage 1 passed)
-            model_scores = {path.stem: 0.0 for path in truth_files}
+            # ---- Reward part 1: the VALUES in each source table, not just the row count
+            table_scores = {
+                table: _table_content_score(connection, table, source_files[table]) if table.lower() in existing else 0.0
+                for table in expected_counts
+            }
+
+            # ---- Stage 2 / reward part 2: data models against the ground truth (only if stage 1 passed)
+            model_details = {}
             if stage1_ok:
                 for path in truth_files:
                     if path.stem.lower() in existing:
-                        matched, columns = _matching_columns(connection, path, sort_keys.get(path.stem, []))
-                        model_scores[path.stem] = matched / columns if columns else 0.0
+                        model_details[path.stem] = _key_aligned_score(connection, path, sort_keys.get(path.stem, []))
+            model_scores = {path.stem: model_details.get(path.stem, {}).get("score", 0.0) for path in truth_files}
             models = {name: score == 1.0 for name, score in model_scores.items()}
         finally:
             connection.close()
@@ -318,16 +322,21 @@ class LocalDestination(Destination):
             "tables_ok": len(tables_ok),
             "tables_missing": sorted(tables_missing),
             "tables_wrong_size": sorted(tables_wrong_size),
+            "content_checked": True,
+            "content_error": "",
+            "table_scores": table_scores,
+            "tables_identical": sum(score == 1.0 for score in table_scores.values()),
             "stage2_evaluated": stage1_ok,
             "models_total": len(models),
             "models_ok": sum(models.values()),
             "models": models,
             "model_scores": model_scores,
+            "model_details": model_details,
         }
 
 
 def _same_value(expected: str, actual: Any) -> bool:
-    """Compare one ground-truth cell (text from a CSV) with one warehouse value."""
+    """Compare one expected cell (text from a CSV) with one warehouse value."""
     if actual is None:
         return expected == ""
     try:
@@ -336,39 +345,80 @@ def _same_value(expected: str, actual: Any) -> bool:
         return expected == str(actual)
 
 
-def _matching_columns(connection: sqlite3.Connection, truth_csv: Path, keys: list[str]) -> tuple[int, int]:
-    """Compare the table named like the CSV with it, column by column.
+def _comparable(value: Any) -> tuple:
+    """A value in a form that sorts and compares the same whether it arrived as 1, 1.0 or "1"."""
+    if value is None or value == "":
+        return (2, 0.0, "")
+    try:
+        return (0, round(float(value), 9), "")
+    except (TypeError, ValueError):
+        return (1, 0.0, str(value))
 
-    Returns (columns that match in every row, ground-truth columns). As in
-    ELT-Bench's evaluator, rows are first sorted by the model's key, and a
-    column counts only if ALL of its values match.
-    """
-    with truth_csv.open(newline="") as file:
+
+def _read_csv(path: Path) -> tuple[list[str], list[dict[str, str]]]:
+    with path.open(newline="") as file:
         reader = csv.DictReader(file)
-        wanted = [column.lower() for column in reader.fieldnames or []]
-        truth = [{column.lower(): value for column, value in row.items()} for row in reader]
-    cursor = connection.execute(f'SELECT * FROM "{truth_csv.stem}"')
+        columns = [column.lower() for column in reader.fieldnames or []]
+        return columns, [{column.lower(): value for column, value in row.items()} for row in reader]
+
+
+def _read_table(connection: sqlite3.Connection, table: str) -> tuple[list[str], list[dict[str, Any]]]:
+    cursor = connection.execute(f'SELECT * FROM "{table}"')
     columns = [description[0].lower() for description in cursor.description]
-    rows = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    return columns, [dict(zip(columns, row)) for row in cursor.fetchall()]
 
-    keys = [key.lower() for key in keys] or wanted
-    # Without the right number of rows, or without the key to line rows up, nothing can match.
-    if len(rows) != len(truth) or any(key not in columns for key in keys):
-        return 0, len(wanted)
 
-    def sort_value(value: Any) -> tuple:
-        try:
-            return (0, float(value), "")
-        except (TypeError, ValueError):
-            return (1, 0.0, str(value))
-
-    truth.sort(key=lambda row: [sort_value(row[key]) for key in keys])
-    rows.sort(key=lambda row: [sort_value(row[key]) for key in keys])
-    matched = sum(
-        column in columns and all(_same_value(expected[column], actual[column]) for expected, actual in zip(truth, rows))
-        for column in wanted  # extra columns in the table are ignored
+def _table_content_score(connection: sqlite3.Connection, table: str, source_csv: Path) -> float:
+    """Loading score of one source table: 1 if it holds exactly the source's
+    rows (any order, extra columns ignored), otherwise 0. No partial credit,
+    because an id column that counts 1, 2, 3, ... could be invented."""
+    wanted, source_rows = _read_csv(source_csv)
+    columns, rows = _read_table(connection, table)
+    if not wanted or any(column not in columns for column in wanted):
+        return 0.0
+    identical = (
+        sorted(tuple(_comparable(row[column]) for column in wanted) for row in rows)
+        == sorted(tuple(_comparable(row[column]) for column in wanted) for row in source_rows)
     )
-    return matched, len(wanted)
+    return 1.0 if identical else 0.0
+
+
+def _key_aligned_score(connection: sqlite3.Connection, truth_csv: Path, keys: list[str]) -> dict[str, float]:
+    """Score of one data model: line rows up by key, then compare columns.
+
+        row share    = keys found on both sides / the larger of the two row counts
+        column share = non-key answer columns that match on every lined-up row
+                       / non-key answer columns
+        score        = row share x column share
+
+    The key only lines rows up and earns nothing. Same rule as
+    key_aligned_score in elt_host_ops.py.
+    """
+    zero = {"score": 0.0, "row_share": 0.0, "column_share": 0.0}
+    wanted, truth = _read_csv(truth_csv)
+    columns, rows = _read_table(connection, truth_csv.stem)
+    keys = [key.lower() for key in keys] or wanted
+    if not truth or not rows or any(key not in columns for key in keys):
+        return zero
+
+    def by_key(table_rows: list[dict]) -> dict[tuple, dict]:
+        found: dict[tuple, dict] = {}
+        for row in table_rows:
+            found.setdefault(tuple(_comparable(row[key]) for key in keys), row)  # a repeated key is compared once
+        return found
+
+    truth_by_key, rows_by_key = by_key(truth), by_key(rows)
+    shared = [key for key in truth_by_key if key in rows_by_key]
+    if not shared:
+        return zero
+    row_share = len(shared) / max(len(truth), len(rows))
+    value_columns = [column for column in wanted if column not in keys]
+    matching = sum(
+        column in columns and all(_same_value(truth_by_key[key][column], rows_by_key[key][column]) for key in shared)
+        for column in value_columns  # extra columns in the table are ignored
+    )
+    column_share = matching / len(value_columns) if value_columns else 1.0
+    return {"score": row_share * column_share, "row_share": row_share, "column_share": column_share}
 
 
 def make_destination(name: str) -> Destination:

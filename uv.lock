@@ -490,13 +490,17 @@ wheels = [
 [[package]]
 name = "elt-rl-env"
 version = "0.1.0"
-source = { editable = "." }
+source = { virtual = "." }
 dependencies = [
+    { name = "pyyaml" },
     { name = "tinker-cookbook" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "tinker-cookbook", specifier = ">=0.7.1" }]
+requires-dist = [
+    { name = "pyyaml" },
+    { name = "tinker-cookbook", specifier = ">=0.7.1" },
+]
 
 [[package]]
 name = "filelock"

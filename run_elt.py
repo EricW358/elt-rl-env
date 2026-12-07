@@ -19,15 +19,16 @@ from datetime import datetime
 from tinker_cookbook.renderers.base import Message, ToolCall, get_text_content
 
 from elt_env import (
-    ELTDatasetBuilder, ELTEnvGroupBuilder, check_grader, hide_secrets, reward_from_grade, rollout_rules,
-    transform_score,
+    ELTDatasetBuilder, ELTEnvGroupBuilder, check_grader, hide_secrets, load_score, make_destination,
+    reward_from_grade, rollout_rules, transform_score,
 )
 
 # --------------------------------------------------------------------------
-# SETTINGS: placeholders for you to choose
+# SETTINGS
 # --------------------------------------------------------------------------
 
-TASK = "books"  # an official ELT-Bench task that setup_one_task.sh has loaded
+TASK = "books"  # an official ELT-Bench task whose source data is loaded (see the README)
+DESTINATION = "snowflake"  # a warehouse name known to destinations.make_destination
 MODEL_NAME = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
 
 MAX_TURNS = 80  # most model messages per attempt
@@ -51,15 +52,24 @@ def print_grade(attempt) -> None:
     if not grade:
         print("[grade]       (the grader did not run)")
         return
-    if "error" in grade:
-        print(f"[grade]       GRADING ERROR: {hide_secrets(str(grade['error']))}")
-        return
-    print(f"[grade]       stage 1: {grade['tables_ok']}/{grade['tables_total']} source tables correct"
-          f" (all correct: {grade['stage1_ok']})")
-    print(f"[grade]       stage 2: {grade['models_ok']}/{grade['models_total']} data models fully correct,"
-          f" column score {transform_score(grade):.2f} (evaluated: {grade['stage2_evaluated']})")
-    for name, score in sorted((grade.get("model_scores") or {}).items()):
-        print(f"[grade]         {name}: {score:.0%} of columns match")
+    total = grade["tables_total"]
+    print(f"[grade]       loading, row counts:  {grade['tables_ok']}/{total} tables"
+          f" (the benchmark's stage 1 passed: {grade['stage1_ok']})")
+    if grade.get("content_checked"):
+        print(f"[grade]       loading, values:      {grade['tables_identical']}/{total} tables fully right,"
+              f" score {load_score(grade):.2f}")
+        for table, detail in sorted((grade.get("tables_not_identical") or {}).items()):
+            print(f"[grade]         {table}: {detail}")
+        if grade.get("content_error"):
+            print(f"[grade]         checker problem: {hide_secrets(str(grade['content_error']))[:400]}")
+    else:
+        print(f"[grade]       loading, values:      NOT CHECKED, scored by row counts ({load_score(grade):.2f})."
+              f" Reason: {hide_secrets(str(grade.get('content_error', '')))[:300]}")
+    print(f"[grade]       transforming:         {grade['models_ok']}/{grade['models_total']} data models fully right,"
+          f" score {transform_score(grade):.2f} (evaluated: {grade['stage2_evaluated']})")
+    for name, detail in sorted((grade.get("model_details") or {}).items()):
+        print(f"[grade]         {name}: rows {detail['row_share']:.2f} x columns {detail['column_share']:.2f}"
+              f" = {detail['score']:.2f}")
     if grade.get("evaluator_error"):
         print(f"[grade]       evaluator message: {hide_secrets(grade['evaluator_error'])[:300]}")
 
@@ -68,9 +78,16 @@ async def check_grader_first() -> None:
     """Grade an empty database before a long run, so a broken grader shows up
     in under a minute instead of at the very end."""
     print("Checking the grader on an empty database first (under a minute) ...")
-    grade = await check_grader(TASK)
+    grade = await check_grader(TASK, make_destination(DESTINATION))
     print(f"Grader OK: an empty warehouse scores {grade['tables_ok']}/{grade['tables_total']} tables"
-          f" and {grade['models_ok']}/{grade['models_total']} data models.\n")
+          f" and {grade['models_ok']}/{grade['models_total']} data models.")
+    if grade.get("ground_truth"):
+        print(f"Answer files read from: {grade['ground_truth']}")
+    if grade.get("content_checked"):
+        print("Content check OK: loading will be scored on the tables' values.\n")
+    else:
+        print("WARNING: the content check did not run, so loading will be scored by ROW COUNTS only."
+              f"\n         Reason: {hide_secrets(str(grade.get('content_error', '')))[:400]}\n")
 
 
 # --------------------------------------------------------------------------
@@ -82,13 +99,14 @@ async def run_scripted() -> None:
     """A do-nothing 'agent': a few harmless commands, then submit.
 
     Expected: every step works and the reward is 0.0, because no data was
-    loaded. That exercises the reset, the sandbox, the tools, the official
-    grader and the cleanup, end to end.
+    loaded. This exercises the reset, the sandbox, the tools, the grader and
+    the cleanup, end to end.
     """
-    builder = ELTEnvGroupBuilder(TASK, MODEL_NAME, group_size=1, max_turns=10)
+    builder = ELTEnvGroupBuilder(
+        TASK, MODEL_NAME, group_size=1, max_turns=10, destination=make_destination(DESTINATION))
     steps = [
         call("bash", command="ls"),
-        call("bash", command="grep -A3 'snowflake:' config.yaml | grep -v password; head -4 data_model.yaml"),
+        call("bash", command="grep -A3 '" + DESTINATION + ":' config.yaml | grep -v password; head -4 data_model.yaml"),
         call("write_file", path="elt/notes.txt", content="hello from the scripted check\n"),
         call("bash", command="cat elt/notes.txt"),
         call("bash", command="cd elt && terraform init -input=false 2>&1 | tail -4"),
@@ -143,7 +161,7 @@ def print_attempt(number: int, attempt, reward: float, trajectory=None) -> None:
     print(f"\n=== attempt {number} ({attempt.run_id}) ===")
     for message in attempt.env.message_env.history:
         if message["role"] == "assistant":
-            # Secrets are hidden BEFORE shortening, so a cut can never leave half a token visible.
+            # Secrets are hidden before shortening, so a cut cannot expose part of one.
             text = hide_secrets((get_text_content(message) or "").strip())
             if text:
                 print(f"[model says]  {text[:200]}")
@@ -156,7 +174,7 @@ def print_attempt(number: int, attempt, reward: float, trajectory=None) -> None:
         print(f"[ended]       after {len(trajectory.transitions)} model turns: {reason}")
     print_grade(attempt)
     grade = attempt.reward.last_grade if attempt.reward else None
-    graded = reward_from_grade(grade) if grade and "error" not in grade else None
+    graded = reward_from_grade(grade) if grade else None
     if graded is not None and abs(graded - reward) > 1e-9:
         print(f"[reward]      {reward}  (the grade was worth {graded:.3f}; set to 0 because the attempt was cut off)")
     else:
@@ -173,7 +191,9 @@ async def run_rollout() -> None:
     sampling_client = await service_client.create_sampling_client(base_model=MODEL_NAME)
     policy = TinkerTokenCompleter(sampling_client, max_tokens=MAX_TOKENS)
 
-    builder = ELTEnvGroupBuilder(TASK, MODEL_NAME, group_size=ROLLOUT_GROUP_SIZE, max_turns=MAX_TURNS)
+    builder = ELTEnvGroupBuilder(
+        TASK, MODEL_NAME, group_size=ROLLOUT_GROUP_SIZE, max_turns=MAX_TURNS,
+        destination=make_destination(DESTINATION))
     print(f"Starting {ROLLOUT_GROUP_SIZE} attempt(s) at '{TASK}' with up to {MAX_TURNS} turns each.")
     print("Each command the model runs is logged below as it happens. This can take a long time.\n")
     group = await do_group_rollout(builder, policy, termination=rollout_rules(MAX_TURNS).termination)
@@ -191,8 +211,7 @@ async def run_rollout() -> None:
 
 
 class NoTranscripts(logging.Filter):
-    """The cookbook's training loop prints every attempt's full transcript.
-    Here that is hundreds of pages per attempt, so keep it off the terminal."""
+    """Keeps the full transcripts that the cookbook's training loop logs off the terminal."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         return "====== Trajectory Group ======" not in record.getMessage()
@@ -213,6 +232,7 @@ async def run_train() -> None:
             group_size=TRAIN_GROUP_SIZE,
             groups_per_batch=TRAIN_GROUPS_PER_BATCH,
             max_turns=MAX_TURNS,
+            destination_name=DESTINATION,
         ),
         learning_rate=LEARNING_RATE,
         max_tokens=MAX_TOKENS,

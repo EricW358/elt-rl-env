@@ -1,22 +1,20 @@
 """The ELT environment for tinker-cookbook RL.
 
-One attempt (rollout) at one ELT task looks like this:
+One attempt at one ELT task:
 
-    1. a private, empty place in the warehouse    (Destination.reset)
-    2. a private computer holding the task files  (a sandbox)
-    3. the model works with three tools           (ELTTools: bash, write_file, submit)
-    4. the warehouse is graded by execution       (Destination.grade -> reward_from_grade)
-    5. everything is deleted                      (cleanup)
+    1. an empty namespace in the warehouse    (Destination.reset)
+    2. a sandbox holding the task files       (Docker, or a folder in the local test)
+    3. the model works with three tools       (ELTTools: bash, write_file, submit)
+    4. the warehouse is graded by execution   (Destination.grade -> reward_from_grade)
+    5. everything is deleted                  (cleanup)
 
-This file never names a warehouse. What differs between warehouses lives in
-destinations.py, and the "computer" is anything with the cookbook's
-SandboxInterface: a Docker container for real runs (docker_sandbox.py), a
-plain folder for the credential-free test (local_sandbox.py).
+Nothing here is warehouse-specific; that lives in destinations.py.
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import shutil
 import tempfile
@@ -45,9 +43,8 @@ logger = logging.getLogger(__name__)
 WORKSPACE = "/workspace"  # the model's working folder inside every sandbox
 
 # ==========================================================================
-# SECRETS. The task's config.yaml holds real passwords and tokens. The model
-# needs them to do the task, but they must never show up in what is printed
-# or logged on this machine (terminal output gets copied around).
+# SECRETS: the task's config.yaml holds real passwords and tokens. The model
+# needs them, but they must not appear in what this machine prints or logs.
 # ==========================================================================
 
 SECRET_KEY_WORDS = ("password", "secret", "token")
@@ -56,12 +53,22 @@ _known_secrets: set[str] = set()
 
 
 def remember_secrets(config: Any) -> None:
-    """Record every long password / secret / token value found in a config."""
+    """Record every long password / secret / token value found in a config.
+
+    A password next to a user name is also recorded in its base64
+    "user:password" form (the HTTP Basic header), which can be decoded back.
+    """
     if isinstance(config, dict):
+        users = [
+            value for key, value in config.items()
+            if isinstance(value, str) and any(word in str(key).lower() for word in ("user", "login", "email"))
+        ]
         for key, value in config.items():
             is_secret_key = any(word in str(key).lower() for word in SECRET_KEY_WORDS)
             if is_secret_key and isinstance(value, str) and len(value) >= MIN_SECRET_LENGTH:
                 _known_secrets.add(value)
+                for user in users:
+                    _known_secrets.add(base64.b64encode(f"{user}:{value}".encode()).decode())
             else:
                 remember_secrets(value)
     elif isinstance(config, list):
@@ -77,11 +84,8 @@ def hide_secrets(text: str) -> str:
 
 
 def _hide_secrets_in_all_logs() -> None:
-    """Pass every log line, from any library, through hide_secrets.
-
-    The cookbook's training loop logs example transcripts, and those contain
-    whatever the model read or typed, including the passwords.
-    """
+    """Pass every log line, from any library, through hide_secrets. (The
+    cookbook's training loop logs transcripts, which contain the passwords.)"""
     make_record = logging.getLogRecordFactory()
     if getattr(make_record, "hides_secrets", False):
         return
@@ -105,47 +109,47 @@ def _hide_secrets_in_all_logs() -> None:
 _hide_secrets_in_all_logs()
 
 # ==========================================================================
-# DESIGN DECISIONS. Placeholders: change them, and write down why.
+# SETTINGS
 # ==========================================================================
 
 COMMAND_TIMEOUT_SECONDS = 600  # longest one shell command may run (ELT-Bench's own runner uses 600)
 MAX_TOOL_OUTPUT_CHARS = 2000  # tool output shown to the model; longer output is cut in the middle
 MAX_TRAJECTORY_TOKENS = 65536  # total tokens one attempt may use (the free model's context is 64K)
 
-# What an attempt scores when a limit (turns or tokens) stops it before it calls `submit`.
-#   False: grade whatever is in the warehouse at that moment. Finished work counts.
-#   True:  score 0 regardless. Teaches "always submit", but hides real progress.
+# What an attempt scores when a limit stops it before it calls `submit`.
+#   False: whatever is in the warehouse at that moment is graded.
+#   True:  0 (the cookbook's default).
 ZERO_REWARD_WHEN_CUT_OFF = False
 
-# The model is told the rule, so the prompt must always match the setting above.
+# The prompt states the rule, so it must match the setting above.
 CUT_OFF_RULE_TEXT = {
-    True: "An attempt that runs out of turns without calling submit gets no credit, so submit as soon as the pipeline is finished.",
-    False: "Your work is graded when you call submit or when you run out of turns, whichever comes first, so get the data loaded and transformed before the turns run out.",
+    True: "An attempt that a limit cuts off before it calls submit gets no credit, so submit as soon as the pipeline is finished.",
+    False: "Your work is graded when you call submit or when a limit cuts the attempt off, whichever comes first, so get the data loaded and transformed early.",
 }
 
 
 def reward_from_grade(grade: dict[str, Any]) -> float:
-    """Turn the evaluator's result into one number. THIS FORMULA IS YOURS TO DESIGN.
+    """The reward: one number from 0 to 1, from what the grader found in the warehouse.
 
-    `grade` has, among others:
-        tables_ok / tables_total   source tables loaded with the right row count   (stage 1)
-        stage1_ok                  True only if ALL source tables are right
-        models_ok / models_total   data models that match the ground truth fully   (stage 2)
-        model_scores               per data model, the fraction of its columns that match
-        stage2_evaluated           the official evaluator checks stage 2 only if stage 1 passed
-
-    Half the credit is for loading (fraction of source tables that are right).
-    Half is for transforming: each data model earns the fraction of its
-    columns that match the ground truth, averaged over the data models. A
-    column counts only if every row is right, so this is still an outcome
-    reward read from the warehouse; it just has more steps than all-or-nothing.
+    Half for loading: the share of source tables in which every value is right.
+    Half for transforming: per data model, row share x column share with rows
+    lined up by the model's key (the key earns nothing), averaged over the
+    data models. As in ELT-Bench, data models count only if its stage-1 check
+    (row counts) passed.
     """
-    load = grade["tables_ok"] / max(grade["tables_total"], 1)
-    return 0.5 * load + 0.5 * transform_score(grade)
+    return 0.5 * load_score(grade) + 0.5 * transform_score(grade)
+
+
+def load_score(grade: dict[str, Any]) -> float:
+    """The share of source tables in which every value is right (0 to 1)."""
+    scores = grade.get("table_scores")
+    if not scores:
+        return grade["tables_ok"] / max(grade["tables_total"], 1)
+    return sum(scores.values()) / len(scores)
 
 
 def transform_score(grade: dict[str, Any]) -> float:
-    """Average over the data models of the fraction of columns that match (0 to 1)."""
+    """Average over the data models of row share x column share (0 to 1)."""
     scores = grade.get("model_scores")
     if not scores:
         return grade["models_ok"] / max(grade["models_total"], 1)
@@ -153,8 +157,8 @@ def transform_score(grade: dict[str, Any]) -> float:
 
 
 def rollout_rules(max_turns: int) -> RolloutConfig:
-    """The cookbook's "agentic" rules (sequential tools, retry on malformed tool
-    calls, no credit for attempts cut off by a limit) with our own budgets."""
+    """The cookbook's "agentic" rollout rules, with this environment's limits
+    and cut-off setting."""
     rules = agentic()
     limits = chz.replace(
         rules.limits,
@@ -167,18 +171,19 @@ def rollout_rules(max_turns: int) -> RolloutConfig:
 
 
 # ==========================================================================
-# PROMPT. The destination supplies the job description and the step-by-step
-# instructions; the part about tools and budgets is the same for every task.
+# PROMPT: the destination supplies the job description and the task steps;
+# the part about tools and limits is the same for every task.
 # ==========================================================================
 
 TOOLS_AND_RULES = """
 TOOL USAGE:
-  - bash: run a shell command inside the container (terraform, dbt, python, cat, ls, grep, head, tail). Output longer than {max_output_chars} characters is cut in the middle, so prefer targeted commands such as grep or head.
+  - bash: run a shell command inside the container (terraform, dbt, python, cat, ls, grep, head, tail). A command is stopped after {command_minutes} minutes. Output longer than {max_output_chars} characters is cut in the middle, so prefer targeted commands such as grep or head.
   - write_file: create or overwrite a file with the given content. Use this for all file edits.
   - submit: call this exactly once when the pipeline is finished, or when you are giving up. Your work is graded after you submit.
 
 You have at most {max_turns} turns. {cut_off_rule}
 Everything you write and read also counts against a total budget of about {token_budget} tokens, and the attempt is cut off when it is used up. Read only what you need: search long files with grep instead of printing them whole.
+A reply without a tool call ends the attempt, so keep calling tools until you submit.
 First state briefly what you are going to do next, then make the tool call, and wait for the result before continuing.
 """
 
@@ -191,6 +196,7 @@ def build_prompts(destination: Destination, task: str, max_turns: int) -> tuple[
         "max_turns": max_turns,
         "cut_off_rule": CUT_OFF_RULE_TEXT[ZERO_REWARD_WHEN_CUT_OFF],
         "max_output_chars": f"{MAX_TOOL_OUTPUT_CHARS:,}",
+        "command_minutes": COMMAND_TIMEOUT_SECONDS // 60,
         "token_budget": f"{MAX_TRAJECTORY_TOKENS:,}",
     }
     system_prompt = (destination.system_intro + TOOLS_AND_RULES).format(**names)
@@ -203,7 +209,7 @@ def build_prompts(destination: Destination, task: str, max_turns: int) -> tuple[
 
 
 def clip_middle(text: str, limit: int) -> str:
-    """Keep the start and the end of long output, and say plainly what was cut."""
+    """Keep the start and the end of long output, and say what was cut."""
     if len(text) <= limit:
         return text
     half = limit // 2
@@ -212,7 +218,7 @@ def clip_middle(text: str, limit: int) -> str:
 
 
 class ELTTools:
-    """The tools for ONE attempt. They all act on that attempt's sandbox."""
+    """The tools of one attempt. They act on that attempt's sandbox."""
 
     def __init__(self, sandbox: SandboxInterface, label: str = ""):
         self.sandbox = sandbox
@@ -224,7 +230,7 @@ class ELTTools:
         command: Annotated[str, "The shell command to run. It runs in /workspace."],
     ) -> ToolResult:
         """Run a shell command inside the container and return its exit code and output."""
-        # Hide secrets BEFORE shortening, so a cut can never leave half a token visible.
+        # Secrets are hidden before shortening, so a cut cannot expose part of one.
         logger.info("[%s] $ %s", self.label, hide_secrets(command).replace("\n", " ")[:160])
         result = await self.sandbox.run_command(command, workdir=WORKSPACE, timeout=COMMAND_TIMEOUT_SECONDS)
         output = f"exit code: {result.exit_code}\n--- stdout ---\n{result.stdout}"
@@ -259,19 +265,14 @@ class ELTTools:
 
 
 async def graded_later(history: list[Message]) -> tuple[float, dict[str, float]]:
-    """The environment's own end-of-episode reward hook: nothing yet.
-
-    The cookbook calls this hook for only SOME endings (submit, no tool call,
-    turn limit). An attempt stopped by the token budget never reaches it and
-    would silently score 0 without being graded. So the real grading is done
-    in ELTEnvGroupBuilder.compute_group_rewards, which the cookbook calls for
-    every attempt, however it ended.
-    """
+    """The env-level reward hook, unused. The cookbook does not call it when the
+    token budget stops an attempt, so all grading is done in
+    ELTEnvGroupBuilder.compute_group_rewards, which it calls for every attempt."""
     return 0.0, {}
 
 
 class ELTReward:
-    """Grades ONE attempt by running ELT-Bench's official evaluator on its database."""
+    """Grades one attempt with its destination's grader."""
 
     def __init__(self, destination: Destination, task: str, database: str, run_id: str):
         self.destination = destination
@@ -281,22 +282,25 @@ class ELTReward:
         self.last_grade: dict[str, Any] | None = None  # kept so it can be printed afterwards
 
     async def grade(self) -> tuple[float, dict[str, float]]:
-        try:
-            grade = await self.destination.grade(self.task, self.database, self.run_id)
-        except Exception as error:  # a broken grader must not crash training
-            logger.error("[%s] grading failed: %s", self.run_id, error)
-            self.last_grade = {"error": str(error)}
-            return 0.0, {"grading_error": 1.0}
+        # No try/except: a grader failure must not become a silent reward of 0.
+        # The error reaches the cookbook, which stops (rollout) or skips the group (train).
+        grade = await self.destination.grade(self.task, self.database, self.run_id)
         self.last_grade = grade
+        if not (grade.get("ok", True) and grade.get("task_graded", True)):
+            reason = grade.get("evaluator_error") or "it wrote no verdict for the task"
+            raise HostOpError(f"[{self.run_id}] the evaluator did not grade this attempt: {reason}")
         reward = reward_from_grade(grade)
         metrics = {
             "stage1_ok": float(grade["stage1_ok"]),
             "tables_ok_frac": grade["tables_ok"] / max(grade["tables_total"], 1),
             "models_ok_frac": grade["models_ok"] / max(grade["models_total"], 1),
+            "load_score": load_score(grade),
             "transform_score": transform_score(grade),
+            # 0.0: the content check could not run, so loading was scored by row counts
+            "content_checked": float(grade.get("content_checked", False)),
+            # tables the content checker could not compare (they score 0)
+            "content_check_errors": float(grade.get("content_check_errors", 0)),
             "stage2_evaluated": float(grade["stage2_evaluated"]),
-            # 1.0 means the evaluator itself broke, so this reward is not trustworthy.
-            "grading_error": float(not (grade.get("ok", True) and grade.get("task_graded", True))),
         }
         logger.info("[%s] graded: reward=%.3f %s", self.run_id, reward, metrics)
         return reward, metrics
@@ -343,8 +347,7 @@ def prepare_workspace(destination: Destination, task: str, database: str, schema
         raise FileNotFoundError(f"Task inputs not found: {source}")
     staging = Path(tempfile.mkdtemp(prefix="elt_rl_"))
     workspace = staging / "workspace"
-    # *_credential.json is the ADMIN login used for reset and grading.
-    # It must never reach the model's sandbox.
+    # *_credential.json is the admin login for reset and grading; it never goes into the sandbox.
     shutil.copytree(source, workspace, ignore=shutil.ignore_patterns("*_credential.json"))
     (workspace / "elt").mkdir(exist_ok=True)
     destination.write_namespace(workspace / "config.yaml", database, schema)
@@ -353,12 +356,10 @@ def prepare_workspace(destination: Destination, task: str, database: str, schema
 
 
 async def check_grader(task: str, destination: Destination | None = None) -> dict:
-    """Fail fast: grade an EMPTY database before spending time on real attempts.
+    """Grade an empty database before any real attempt.
 
-    The grader runs only at the END of an attempt, so a broken grader would
-    otherwise be discovered after a long rollout, with nothing to show for it.
-    This makes a throwaway database, grades it and deletes it. It also checks
-    the most basic property of a reward: doing nothing must score nothing.
+    A broken grader then shows up in under a minute instead of after a long
+    rollout, and this checks that doing nothing scores nothing.
     """
     destination = destination or make_destination("snowflake")
     run_id = "check" + uuid.uuid4().hex[:6]
@@ -406,10 +407,9 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
         renderer = get_renderer(model_info.get_recommended_renderer_name(self.model_name), tokenizer)
         system_prompt, task_instruction = build_prompts(self.destination, self.task, self.max_turns)
 
-        # The cookbook may call make_envs again to retry an attempt that crashed,
-        # while the other attempts are still running. So earlier attempts are
-        # kept in self.attempts (cleanup must still reach them), and a failure
-        # here removes only what this call created.
+        # The cookbook may call make_envs again to retry a crashed attempt, so
+        # earlier attempts stay in self.attempts (cleanup must still reach
+        # them) and a failure here removes only what this call created.
         created: list[Attempt] = []
         try:
             for _ in range(self.group_size):
@@ -420,11 +420,11 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
                 created.append(attempt)
                 self.attempts.append(attempt)
 
-                # 1. A clean, private place in the warehouse.
+                # 1. an empty namespace in the warehouse
                 await self.destination.reset(attempt.staging / "workspace", database, schema)
-                # 2. A clean, private computer.
+                # 2. a sandbox with the task files
                 attempt.sandbox = await self.sandbox_factory(attempt.staging / "workspace")
-                # 3. Tools and reward that belong to this attempt only.
+                # 3. tools and grader for this attempt only
                 tools = ELTTools(attempt.sandbox, label=run_id)
                 tool_list = [tools.bash, tools.write_file, tools.submit]
                 attempt.reward = ELTReward(self.destination, self.task, database, run_id)
@@ -447,11 +447,9 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
         return [attempt.env for attempt in created]
 
     async def compute_group_rewards(self, trajectory_group: list, env_group: Sequence[Env]) -> list:
-        """Grade every attempt in the group: one (reward, metrics) pair each.
-
-        The cookbook calls this after all attempts have stopped, for whatever
-        reason, and before cleanup. This is the ONLY place rewards come from.
-        """
+        """Grade every attempt: one (reward, metrics) pair each. The cookbook
+        calls this once all attempts have stopped, however they ended, and
+        before cleanup. It is the only place rewards come from."""
         attempt_of = {id(attempt.env): attempt for attempt in self.attempts}
         return list(await asyncio.gather(*(attempt_of[id(env)].reward.grade() for env in env_group)))
 
@@ -466,10 +464,18 @@ class ELTEnvGroupBuilder(EnvGroupBuilder):
         if attempt.sandbox is not None:
             if self.destination.sandbox_cleanup_command:
                 try:
-                    # For ELT-Bench: removes what the model created in Airbyte.
-                    await attempt.sandbox.run_command(
+                    # for ELT-Bench: removes what the model created in Airbyte
+                    result = await attempt.sandbox.run_command(
                         self.destination.sandbox_cleanup_command, workdir=WORKSPACE, timeout=300
                     )
+                    lines = hide_secrets(f"{result.stdout}\n{result.stderr}").strip().splitlines()
+                    if result.exit_code == 0:
+                        # logged, so every run records what was removed
+                        logger.info("[%s] cleanup in the sandbox: %s", attempt.run_id, (lines or ["(no output)"])[-1][:200])
+                    else:
+                        attempt.notes.append(
+                            f"sandbox cleanup command failed (exit code {result.exit_code}): {' | '.join(lines[-3:])[:400]}"
+                        )
                 except Exception as error:
                     attempt.notes.append(f"sandbox cleanup command failed: {error}")
             try:
